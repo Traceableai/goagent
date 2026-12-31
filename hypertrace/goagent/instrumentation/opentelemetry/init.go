@@ -28,6 +28,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	otlpgrpc "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	otlphttp "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -213,6 +214,48 @@ func makeMetricsExporterFactory(cfg *config.AgentConfig) func(opts ...ServiceOpt
 			return stdoutmetric.New()
 		}
 	default:
+		if cfg.Reporting.TraceReporterType == config.TraceReporterType_OTLP_HTTP {
+			endpoint := cfg.GetReporting().GetMetricEndpoint().GetValue()
+			if len(endpoint) == 0 {
+				endpoint = cfg.GetReporting().GetEndpoint().GetValue()
+			}
+
+			standardOpts := []otlpmetrichttp.Option{
+				otlpmetrichttp.WithEndpoint(endpoint),
+			}
+
+			if !cfg.GetReporting().GetSecure().GetValue() {
+				standardOpts = append(standardOpts, otlpmetrichttp.WithInsecure())
+			}
+
+			certFile := cfg.GetReporting().GetCertFile().GetValue()
+			if len(certFile) > 0 {
+				standardOpts = append(standardOpts, otlpmetrichttp.WithTLSClientConfig(createTLSConfig(cfg.GetReporting())))
+			}
+
+			if cfg.GetReporting().GetCompressionType() == config.CompressionType_COMPRESSION_TYPE_GZIP {
+				standardOpts = append(standardOpts, otlpmetrichttp.WithCompression(otlpmetrichttp.GzipCompression))
+			}
+
+			return func(opts ...ServiceOption) (metric.Exporter, error) {
+				serviceOpts := &ServiceOptions{
+					headers: make(map[string]string),
+				}
+				for _, opt := range opts {
+					opt(serviceOpts)
+				}
+
+				if cfg.GetReporting().GetToken().GetValue() != "" {
+					serviceOpts.headers[tracaebleaiAgentTokenKey] = cfg.GetReporting().GetToken().GetValue()
+				}
+
+				finalOpts := append([]otlpmetrichttp.Option{}, standardOpts...)
+				finalOpts = append(finalOpts, otlpmetrichttp.WithHeaders(serviceOpts.headers))
+
+				return otlpmetrichttp.New(context.Background(), finalOpts...)
+			}
+		}
+
 		return func(opts ...ServiceOption) (metric.Exporter, error) {
 			endpoint := cfg.GetReporting().GetMetricEndpoint().GetValue()
 			if len(endpoint) == 0 {
@@ -713,15 +756,29 @@ func initializeMetrics(cfg *config.AgentConfig, versionInfoAttrs []attribute.Key
 }
 
 func shouldDisableMetrics(cfg *config.AgentConfig) bool {
-	// Disable metrics if the tracing exporter is not OTLP(grpc) and the metrics endpoint is not explicitly set.
-	// This is because we use the traces OTLP endpoint for metrics if the metrics endpoint is not set.
-	// By default the traces endpoint is zipkin which does not have support for metrics.
-	if cfg.GetReporting() != nil && cfg.GetReporting().GetTraceReporterType() != config.TraceReporterType_OTLP &&
-		len(cfg.GetReporting().GetMetricEndpoint().GetValue()) == 0 {
+	if cfg.GetTelemetry() == nil || !cfg.GetTelemetry().GetMetricsEnabled().GetValue() {
 		return true
 	}
 
-	return cfg.GetTelemetry() == nil || !cfg.GetTelemetry().GetMetricsEnabled().GetValue()
+	if cfg.GetReporting() == nil {
+		return true
+	}
+
+	reporterType := cfg.GetReporting().GetTraceReporterType()
+	if reporterType == config.TraceReporterType_OTLP || reporterType == config.TraceReporterType_OTLP_HTTP {
+		// OTLP and OTLP/HTTP use reporting.endpoint for metrics when metric_endpoint is unset.
+		if len(cfg.GetReporting().GetEndpoint().GetValue()) == 0 {
+			return true
+		}
+		return false
+	}
+
+	// Zipkin, logging, and other trace exporters require an explicit metrics endpoint.
+	if len(cfg.GetReporting().GetMetricEndpoint().GetValue()) == 0 {
+		return true
+	}
+
+	return false
 }
 
 func shouldUseCustomBatchSpanProcessor(cfg *config.AgentConfig) bool {

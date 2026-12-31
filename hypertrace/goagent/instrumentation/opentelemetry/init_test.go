@@ -413,6 +413,11 @@ func TestShouldDisableMetrics(t *testing.T) {
 	assert.False(t, shouldDisableMetrics(cfg))
 
 	cfg = config.Load()
+	cfg.Reporting.TraceReporterType = v1.TraceReporterType_OTLP_HTTP
+	cfg.Reporting.Endpoint = config.String("https://collector.example:4318")
+	assert.False(t, shouldDisableMetrics(cfg))
+
+	cfg = config.Load()
 	cfg.Telemetry.MetricsEnabled = config.Bool(false)
 	assert.True(t, shouldDisableMetrics(cfg))
 
